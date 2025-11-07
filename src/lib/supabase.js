@@ -1167,7 +1167,8 @@ export const dbOperations = {
 
       if (fetchError) throw fetchError
 
-      const newQuantity = parseFloat(material.current_quantity) + quantityChange
+      const previousQuantity = parseFloat(material.current_quantity)
+      const newQuantity = previousQuantity + quantityChange
 
       const { data, error } = await supabase
         .from('rawMaterials')
@@ -1178,7 +1179,38 @@ export const dbOperations = {
         .eq('material_name', materialName)
         .select()
 
-      return { data, error }
+      if (error) throw error
+
+      // Log the change to raw_material_logs table
+      // Only log if quantity actually changed
+      if (previousQuantity !== newQuantity) {
+        try {
+          const logType = quantityChange < 0 ? 'used' : 'purchased'
+          const quantityChangeValue = newQuantity - previousQuantity
+          
+          await supabase
+            .from('raw_material_logs')
+            .insert([{
+              material_id: material.id,
+              material_name: materialName,
+              type: logType,
+              previous_quantity: previousQuantity,
+              current_quantity: newQuantity,
+              quantity_change: quantityChangeValue,
+              unit: material.unit || 'kg',
+              total: newQuantity,
+              created_at: new Date().toISOString()
+            }])
+        } catch (logError) {
+          // Don't fail the main operation if logging fails
+          // Only log if it's not a missing table error
+          if (!logError.message || (!logError.message.includes('does not exist') && !logError.message.includes('relation'))) {
+            console.error('Error logging material change:', logError)
+          }
+        }
+      }
+
+      return { data, error: null }
     } catch (error) {
       console.error('Error updating raw material quantity:', error)
       return { data: null, error: error.message }

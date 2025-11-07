@@ -1277,6 +1277,7 @@ import { dbOperations } from '@/lib/supabase';
 export default function SalesInventory({ data = [], onRefresh = () => { } }) {
   const [showSaleForm, setShowSaleForm] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState(null);
+  const [selectedProducts, setSelectedProducts] = useState([]); // Track multiple selected products
   const [editingInventoryProduct, setEditingInventoryProduct] = useState(null);
   const [editingSalesRecord, setEditingSalesRecord] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -1308,6 +1309,15 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
     total_amount: "",
     date: new Date().toISOString().split('T')[0],
     remarks: "",
+  });
+
+  // State for multiple product sales - each product has its own sale data
+  const [multiProductSaleData, setMultiProductSaleData] = useState({
+    customer: "",
+    customer_details: "",
+    date: new Date().toISOString().split('T')[0],
+    remarks: "",
+    products: [] // Array of { product, requested, sold, price_meter, subtotal, total_amount }
   });
 
   // Load sales data on component mount
@@ -1540,6 +1550,7 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
   const handleSale = (product) => {
     const saleId = `SALE-${Date.now()}`;
     setSelectedProduct(product);
+    setSelectedProducts([]); // Clear multi-selection
     setShowSaleForm(true);
     setSaleData({
       id: saleId,
@@ -1557,6 +1568,53 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
     });
   };
 
+  // Handle checkbox selection for multiple products
+  const handleProductSelect = (product, isSelected) => {
+    if (isSelected) {
+      setSelectedProducts([...selectedProducts, product]);
+    } else {
+      setSelectedProducts(selectedProducts.filter(p => p.id !== product.id));
+    }
+  };
+
+  // Handle "Select All" checkbox
+  const handleSelectAll = (isSelected) => {
+    if (isSelected) {
+      setSelectedProducts([...sortedAndFilteredProducts]);
+    } else {
+      setSelectedProducts([]);
+    }
+  };
+
+  // Handle "Sell Selected" button
+  const handleSellSelected = () => {
+    if (selectedProducts.length === 0) {
+      alert("Please select at least one product to sell");
+      return;
+    }
+
+    // Initialize sale data for each selected product
+    const productsSaleData = selectedProducts.map(product => ({
+      product: product,
+      requested: "",
+      sold: "",
+      price_meter: product.price_per_meter,
+      subtotal: "",
+      total_amount: ""
+    }));
+
+    setMultiProductSaleData({
+      customer: "",
+      customer_details: "",
+      date: new Date().toISOString().split('T')[0],
+      remarks: "",
+      products: productsSaleData
+    });
+
+    setSelectedProduct(null); // Clear single product selection
+    setShowSaleForm(true);
+  };
+
   // Function to calculate subtotal and total amount automatically
   const calculateAmounts = (soldLength, pricePerMeter) => {
     const lengthNum = parseFloat(soldLength || 0);
@@ -1569,6 +1627,12 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
   };
 
   const processSale = async () => {
+    // Handle multiple products sale
+    if (selectedProducts.length > 0 && multiProductSaleData.products.length > 0) {
+      return await processMultipleSales();
+    }
+
+    // Handle single product sale (existing logic)
     const {
       customer,
       product_brand,
@@ -1626,6 +1690,95 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
     } catch (error) {
       console.error("Error processing sale:", error);
       alert(`Failed to process sale: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Process multiple sales - each product creates a separate record
+  const processMultipleSales = async () => {
+    const { customer, customer_details, date, remarks, products } = multiProductSaleData;
+
+    if (!customer || !date) {
+      alert("Please fill in Customer Name and Date");
+      return;
+    }
+
+    // Validate all products have required fields
+    for (let i = 0; i < products.length; i++) {
+      const productSale = products[i];
+      if (!productSale.requested || !productSale.sold || !productSale.price_meter) {
+        alert(`Please fill in all required fields for ${productSale.product.brand_name} ${productSale.product.product_name}`);
+        return;
+      }
+
+      if (parseFloat(productSale.requested) <= 0 || parseFloat(productSale.sold) <= 0 || parseFloat(productSale.price_meter) <= 0) {
+        alert(`All numeric values must be positive for ${productSale.product.brand_name} ${productSale.product.product_name}`);
+        return;
+      }
+
+      if (parseFloat(productSale.sold) > productSale.product.available_length) {
+        alert(`Sold length cannot exceed available stock for ${productSale.product.brand_name} ${productSale.product.product_name} (${productSale.product.available_length}m)`);
+        return;
+      }
+    }
+
+    setLoading(true);
+    const results = [];
+    const errors = [];
+
+    try {
+      // Process each product as a separate sale
+      for (let i = 0; i < products.length; i++) {
+        const productSale = products[i];
+        const saleId = `SALE-${Date.now()}-${Math.random().toString(36).substr(2, 9)}-${i}`;
+
+        try {
+          const result = await dbOperations.createSaleFromInventory(productSale.product.id, {
+            id: saleId,
+            customer: customer,
+            customer_details: customer_details || "",
+            product_brand: productSale.product.brand_name,
+            product_name: productSale.product.product_name,
+            requested: parseFloat(productSale.requested),
+            sold: parseFloat(productSale.sold),
+            price_meter: parseFloat(productSale.price_meter),
+            subtotal: parseFloat(productSale.subtotal || productSale.sold * productSale.price_meter),
+            total_amount: parseFloat(productSale.total_amount || productSale.sold * productSale.price_meter),
+            date: date,
+            remarks: remarks || ""
+          });
+
+          if (result.success) {
+            results.push({ product: productSale.product.product_name, saleId: result.data.saleId || saleId });
+          } else {
+            errors.push({ product: productSale.product.product_name, error: result.error });
+          }
+        } catch (error) {
+          errors.push({ product: productSale.product.product_name, error: error.message });
+        }
+      }
+
+      onRefresh();
+      loadSalesData();
+      setShowSaleForm(false);
+      setSelectedProducts([]);
+      setMultiProductSaleData({
+        customer: "",
+        customer_details: "",
+        date: new Date().toISOString().split('T')[0],
+        remarks: "",
+        products: []
+      });
+
+      if (errors.length > 0) {
+        alert(`Some sales completed successfully, but ${errors.length} failed:\n${errors.map(e => `${e.product}: ${e.error}`).join('\n')}`);
+      } else {
+        alert(`All ${results.length} sales completed successfully! Each product has been recorded as a separate entry in Customer Sales Records.`);
+      }
+    } catch (error) {
+      console.error("Error processing multiple sales:", error);
+      alert(`Failed to process sales: ${error.message}`);
     } finally {
       setLoading(false);
     }
@@ -1844,32 +1997,44 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
         </div>
 
         {/* Sale Form */}
-        {showSaleForm && selectedProduct && (
+        {showSaleForm && (
           <div className="mb-6 p-4 bg-gray-50 rounded-lg border border-gray-200">
             <h3 className="text-base sm:text-lg font-medium mb-4">
-              Process Sale - {selectedProduct.brand_name} {selectedProduct.product_name}
+              {selectedProducts.length > 0 && multiProductSaleData.products.length > 0
+                ? `Process Sale - ${selectedProducts.length} Product${selectedProducts.length > 1 ? 's' : ''}`
+                : selectedProduct
+                  ? `Process Sale - ${selectedProduct.brand_name} ${selectedProduct.product_name}`
+                  : 'Process Sale'}
             </h3>
             <div className="space-y-4">
-              {/* Row 1: Customer Information */}
+              {/* Common Customer Information - shown for both single and multiple */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Sale ID *</label>
-                  <input
-                    type="text"
-                    value={saleData.id}
-                    onChange={(e) => setSaleData({ ...saleData, id: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-gray-100"
-                    required
-                    readOnly
-                  />
-                </div>
+                {selectedProducts.length === 0 && selectedProduct && (
+                  <div className="space-y-1">
+                    <label className="text-sm font-medium text-gray-700">Sale ID *</label>
+                    <input
+                      type="text"
+                      value={saleData.id}
+                      onChange={(e) => setSaleData({ ...saleData, id: e.target.value })}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-gray-100"
+                      required
+                      readOnly
+                    />
+                  </div>
+                )}
                 <div className="space-y-1">
                   <label className="text-sm font-medium text-gray-700">Customer Name *</label>
                   <input
                     type="text"
                     placeholder="Enter customer name"
-                    value={saleData.customer}
-                    onChange={(e) => setSaleData({ ...saleData, customer: e.target.value })}
+                    value={selectedProducts.length > 0 ? multiProductSaleData.customer : saleData.customer}
+                    onChange={(e) => {
+                      if (selectedProducts.length > 0) {
+                        setMultiProductSaleData({ ...multiProductSaleData, customer: e.target.value });
+                      } else {
+                        setSaleData({ ...saleData, customer: e.target.value });
+                      }
+                    }}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
                     required
                   />
@@ -1879,167 +2044,295 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
                   <input
                     type="text"
                     placeholder="Phone/Address/Email"
-                    value={saleData.customer_details}
-                    onChange={(e) => setSaleData({ ...saleData, customer_details: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                  />
-                </div>
-              </div>
-
-              {/* Row 2: Product Information */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Product Brand *</label>
-                  <input
-                    type="text"
-                    value={saleData.product_brand}
-                    onChange={(e) => setSaleData({ ...saleData, product_brand: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                    required
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Product Name *</label>
-                  <input
-                    type="text"
-                    value={saleData.product_name}
-                    onChange={(e) => setSaleData({ ...saleData, product_name: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                    required
-                  />
-                </div>
-              </div>
-
-              {/* Row 3: Length and Price Information */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Requested Length (m) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={saleData.requested}
+                    value={selectedProducts.length > 0 ? multiProductSaleData.customer_details : saleData.customer_details}
                     onChange={(e) => {
-                      const newRequestedLength = e.target.value;
-                      const amounts = calculateAmounts(saleData.sold || newRequestedLength, saleData.price_meter);
-                      setSaleData({
-                        ...saleData,
-                        requested: newRequestedLength, // ✅ FIXED: Update the requested field
-                        subtotal: amounts.subtotal,
-                        total_amount: amounts.total_amount
-                      });
+                      if (selectedProducts.length > 0) {
+                        setMultiProductSaleData({ ...multiProductSaleData, customer_details: e.target.value });
+                      } else {
+                        setSaleData({ ...saleData, customer_details: e.target.value });
+                      }
                     }}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                    required
                   />
                 </div>
-
-
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Sold Length (m) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={saleData.sold}
-                    onChange={(e) => {
-                      const newSoldLength = e.target.value;
-                      const amounts = calculateAmounts(newSoldLength, saleData.price_meter);
-                      setSaleData({
-                        ...saleData,
-                        sold: newSoldLength,
-                        subtotal: amounts.subtotal,
-                        total_amount: amounts.total_amount
-                      });
-                    }}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                    required
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Price per Meter (₹) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={saleData.price_meter}
-                    onChange={(e) => {
-                      const newPrice = e.target.value;
-                      const amounts = calculateAmounts(saleData.sold, newPrice);
-                      setSaleData({
-                        ...saleData,
-                        price_meter: newPrice,
-                        subtotal: amounts.subtotal,
-                        total_amount: amounts.total_amount
-                      });
-                    }}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                    required
-                  />
-                </div>
-
-
                 <div className="space-y-1">
                   <label className="text-sm font-medium text-gray-700">Sale Date *</label>
                   <input
                     type="date"
-                    value={saleData.date}
-                    onChange={(e) => setSaleData({ ...saleData, date: e.target.value })}
+                    value={selectedProducts.length > 0 ? multiProductSaleData.date : saleData.date}
+                    onChange={(e) => {
+                      if (selectedProducts.length > 0) {
+                        setMultiProductSaleData({ ...multiProductSaleData, date: e.target.value });
+                      } else {
+                        setSaleData({ ...saleData, date: e.target.value });
+                      }
+                    }}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
                     required
                   />
                 </div>
               </div>
 
-              {/* Row 4: Amount Information */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Subtotal (₹) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={saleData.subtotal}
-                    onChange={(e) => setSaleData({ ...saleData, subtotal: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-blue-50"
-                    required
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-sm font-medium text-gray-700">Total Amount (₹) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={saleData.total_amount}
-                    onChange={(e) => setSaleData({ ...saleData, total_amount: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-green-50"
-                    required
-                  />
-                </div>
-              </div>
+              {/* Multiple Products Form */}
+              {selectedProducts.length > 0 && multiProductSaleData.products.length > 0 ? (
+                <>
+                  <div className="space-y-4">
+                    <div className="text-sm font-medium text-gray-700 mb-2">Products to Sell:</div>
+                    {multiProductSaleData.products.map((productSale, index) => (
+                      <div key={index} className="p-4 border border-gray-300 rounded-lg bg-white">
+                        <div className="mb-3 pb-2 border-b border-gray-200">
+                          <h4 className="font-medium text-gray-800">
+                            {productSale.product.brand_name} - {productSale.product.product_name}
+                          </h4>
+                          <div className="text-xs text-gray-500 mt-1">
+                            Available: {productSale.product.available_length}m | 
+                            Price: {formatCurrency(productSale.product.price_per_meter)}/m
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-xs font-medium text-gray-700">Requested (m) *</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={productSale.requested}
+                              onChange={(e) => {
+                                const updatedProducts = [...multiProductSaleData.products];
+                                updatedProducts[index].requested = e.target.value;
+                                setMultiProductSaleData({ ...multiProductSaleData, products: updatedProducts });
+                              }}
+                              className="w-full px-2 py-1.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-medium text-gray-700">Sold (m) *</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={productSale.sold}
+                              onChange={(e) => {
+                                const newSold = e.target.value;
+                                const amounts = calculateAmounts(newSold, productSale.price_meter);
+                                const updatedProducts = [...multiProductSaleData.products];
+                                updatedProducts[index].sold = newSold;
+                                updatedProducts[index].subtotal = amounts.subtotal;
+                                updatedProducts[index].total_amount = amounts.total_amount;
+                                setMultiProductSaleData({ ...multiProductSaleData, products: updatedProducts });
+                              }}
+                              className="w-full px-2 py-1.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-medium text-gray-700">Price/Meter (₹) *</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={productSale.price_meter}
+                              onChange={(e) => {
+                                const newPrice = e.target.value;
+                                const amounts = calculateAmounts(productSale.sold, newPrice);
+                                const updatedProducts = [...multiProductSaleData.products];
+                                updatedProducts[index].price_meter = newPrice;
+                                updatedProducts[index].subtotal = amounts.subtotal;
+                                updatedProducts[index].total_amount = amounts.total_amount;
+                                setMultiProductSaleData({ ...multiProductSaleData, products: updatedProducts });
+                              }}
+                              className="w-full px-2 py-1.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-medium text-gray-700">Subtotal (₹) *</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={productSale.subtotal || (productSale.sold * productSale.price_meter)}
+                              onChange={(e) => {
+                                const updatedProducts = [...multiProductSaleData.products];
+                                updatedProducts[index].subtotal = e.target.value;
+                                updatedProducts[index].total_amount = e.target.value;
+                                setMultiProductSaleData({ ...multiProductSaleData, products: updatedProducts });
+                              }}
+                              className="w-full px-2 py-1.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-blue-50"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-medium text-gray-700">Total (₹) *</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={productSale.total_amount || (productSale.sold * productSale.price_meter)}
+                              onChange={(e) => {
+                                const updatedProducts = [...multiProductSaleData.products];
+                                updatedProducts[index].total_amount = e.target.value;
+                                setMultiProductSaleData({ ...multiProductSaleData, products: updatedProducts });
+                              }}
+                              className="w-full px-2 py-1.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-green-50"
+                              required
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-sm font-medium text-gray-700">Remarks</label>
+                    <textarea
+                      placeholder="Additional notes or comments (optional)"
+                      value={multiProductSaleData.remarks}
+                      onChange={(e) => setMultiProductSaleData({ ...multiProductSaleData, remarks: e.target.value })}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                      rows="2"
+                    />
+                  </div>
+                </>
+              ) : selectedProduct ? (
+                <>
+                  {/* Single Product Form */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Product Brand *</label>
+                      <input
+                        type="text"
+                        value={saleData.product_brand}
+                        onChange={(e) => setSaleData({ ...saleData, product_brand: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Product Name *</label>
+                      <input
+                        type="text"
+                        value={saleData.product_name}
+                        onChange={(e) => setSaleData({ ...saleData, product_name: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
 
-              {/* Row 5: Remarks */}
-              <div className="space-y-1">
-                <label className="text-sm font-medium text-gray-700">Remarks</label>
-                <textarea
-                  placeholder="Additional notes or comments (optional)"
-                  value={saleData.remarks}
-                  onChange={(e) => setSaleData({ ...saleData, remarks: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
-                  rows="2"
-                />
-              </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Requested Length (m) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={saleData.requested}
+                        onChange={(e) => {
+                          const newRequestedLength = e.target.value;
+                          const amounts = calculateAmounts(saleData.sold || newRequestedLength, saleData.price_meter);
+                          setSaleData({
+                            ...saleData,
+                            requested: newRequestedLength,
+                            subtotal: amounts.subtotal,
+                            total_amount: amounts.total_amount
+                          });
+                        }}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Sold Length (m) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={saleData.sold}
+                        onChange={(e) => {
+                          const newSoldLength = e.target.value;
+                          const amounts = calculateAmounts(newSoldLength, saleData.price_meter);
+                          setSaleData({
+                            ...saleData,
+                            sold: newSoldLength,
+                            subtotal: amounts.subtotal,
+                            total_amount: amounts.total_amount
+                          });
+                        }}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Price per Meter (₹) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={saleData.price_meter}
+                        onChange={(e) => {
+                          const newPrice = e.target.value;
+                          const amounts = calculateAmounts(saleData.sold, newPrice);
+                          setSaleData({
+                            ...saleData,
+                            price_meter: newPrice,
+                            subtotal: amounts.subtotal,
+                            total_amount: amounts.total_amount
+                          });
+                        }}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
 
-              {/* Info Section */}
-              <div className="text-xs sm:text-sm text-gray-600 bg-blue-50 p-3 rounded border-l-4 border-blue-400">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <span><strong>Available Stock:</strong> {selectedProduct.available_length}m</span>
-                  <span><strong>Suggested Price:</strong> {formatCurrency(selectedProduct.price_per_meter)}/m</span>
-                  <span><strong>Max Sellable:</strong> {selectedProduct.available_length}m</span>
-                </div>
-              </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Subtotal (₹) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={saleData.subtotal}
+                        onChange={(e) => setSaleData({ ...saleData, subtotal: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-blue-50"
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-sm font-medium text-gray-700">Total Amount (₹) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={saleData.total_amount}
+                        onChange={(e) => setSaleData({ ...saleData, total_amount: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm bg-green-50"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-sm font-medium text-gray-700">Remarks</label>
+                    <textarea
+                      placeholder="Additional notes or comments (optional)"
+                      value={saleData.remarks}
+                      onChange={(e) => setSaleData({ ...saleData, remarks: e.target.value })}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 ring-[#8B7CF8] text-sm"
+                      rows="2"
+                    />
+                  </div>
+
+                  <div className="text-xs sm:text-sm text-gray-600 bg-blue-50 p-3 rounded border-l-4 border-blue-400">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <span><strong>Available Stock:</strong> {selectedProduct.available_length}m</span>
+                      <span><strong>Suggested Price:</strong> {formatCurrency(selectedProduct.price_per_meter)}/m</span>
+                      <span><strong>Max Sellable:</strong> {selectedProduct.available_length}m</span>
+                    </div>
+                  </div>
+                </>
+              ) : null}
 
               {/* Action Buttons */}
               <div className="flex space-x-3 pt-2">
@@ -2048,10 +2341,21 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
                   disabled={loading}
                   className="flex items-center justify-center bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 text-sm px-6 py-2.5 font-medium"
                 >
-                  {loading ? "Processing..." : "Process Sale"}
+                  {loading ? "Processing..." : selectedProducts.length > 0 ? `Process ${selectedProducts.length} Sale${selectedProducts.length > 1 ? 's' : ''}` : "Process Sale"}
                 </button>
                 <button
-                  onClick={() => setShowSaleForm(false)}
+                  onClick={() => {
+                    setShowSaleForm(false);
+                    setSelectedProducts([]);
+                    setSelectedProduct(null);
+                    setMultiProductSaleData({
+                      customer: "",
+                      customer_details: "",
+                      date: new Date().toISOString().split('T')[0],
+                      remarks: "",
+                      products: []
+                    });
+                  }}
                   className="flex items-center justify-center bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm px-6 py-2.5 font-medium"
                 >
                   Cancel
@@ -2061,12 +2365,36 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
           </div>
         )}
 
+        {/* Sell Selected Button */}
+        {selectedProducts.length > 0 && (
+          <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between">
+            <span className="text-sm font-medium text-blue-800">
+              {selectedProducts.length} product{selectedProducts.length > 1 ? 's' : ''} selected
+            </span>
+            <button
+              onClick={handleSellSelected}
+              className="flex items-center space-x-2 bg-[#8B7CF8] text-white px-4 py-2 rounded-lg hover:bg-[#7B6CF8] text-sm font-medium"
+            >
+              <ShoppingCart className="h-4 w-4" />
+              <span>Sell Selected ({selectedProducts.length})</span>
+            </button>
+          </div>
+        )}
+
         {/* Inventory Table */}
         <div className="overflow-x-auto border border-gray-300 rounded-lg mb-8">
           <table className="w-full min-w-[900px] border-collapse">
             <thead>
               <tr className="bg-[#8B7CF8]">
                 <th className="px-2 md:px-4 py-2 md:py-3 text-left text-xs md:text-sm font-medium text-white border-r border-white/20 rounded-tl-lg whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={selectedProducts.length > 0 && selectedProducts.length === sortedAndFilteredProducts.length}
+                    onChange={(e) => handleSelectAll(e.target.checked)}
+                    className="w-4 h-4 cursor-pointer"
+                  />
+                </th>
+                <th className="px-2 md:px-4 py-2 md:py-3 text-left text-xs md:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">
                   Brand Name
                 </th>
                 <th className="px-2 md:px-4 py-2 md:py-3 text-left text-xs md:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">
@@ -2095,10 +2423,19 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
                   <tr
                     key={product.id}
                     className={`hover:bg-gray-50 border-b border-gray-200 ${index % 2 === 0 ? "bg-white" : "bg-gray-50/50"
-                      }`}
+                      } ${selectedProducts.some(p => p.id === product.id) ? 'bg-blue-50' : ''}`}
                   >
                     {editingInventoryProduct && editingInventoryProduct.id === product.id ? (
                       <>
+                        <td className="px-2 md:px-4 py-2 md:py-3 border-r border-gray-200">
+                          <input
+                            type="checkbox"
+                            checked={selectedProducts.some(p => p.id === product.id)}
+                            onChange={(e) => handleProductSelect(product, e.target.checked)}
+                            className="w-4 h-4 cursor-pointer"
+                            disabled
+                          />
+                        </td>
                         <td className="px-2 md:px-4 py-2 md:py-3 border-r border-gray-200">
                           <input
                             type="text"
@@ -2192,6 +2529,14 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
                       </>
                     ) : (
                       <>
+                        <td className="px-2 md:px-4 py-2 md:py-3 border-r border-gray-200">
+                          <input
+                            type="checkbox"
+                            checked={selectedProducts.some(p => p.id === product.id)}
+                            onChange={(e) => handleProductSelect(product, e.target.checked)}
+                            className="w-4 h-4 cursor-pointer"
+                          />
+                        </td>
                         <td className="px-2 md:px-4 py-2 md:py-3 text-xs md:text-sm text-gray-900 border-r border-gray-200">
                           {product.brand_name}
                         </td>
@@ -2254,7 +2599,7 @@ export default function SalesInventory({ data = [], onRefresh = () => { } }) {
               ) : (
                 <tr>
                   <td
-                    colSpan="7"
+                    colSpan="8"
                     className="px-2 md:px-4 py-6 md:py-8 text-center text-gray-500 text-xs md:text-sm"
                   >
                     {showLowStockOnly

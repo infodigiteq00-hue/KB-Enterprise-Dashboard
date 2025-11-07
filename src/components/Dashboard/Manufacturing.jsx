@@ -19,6 +19,8 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
   const [selectedProductFromDropdown, setSelectedProductFromDropdown] = useState('');
   const [manualProductInput, setManualProductInput] = useState('');
   const [insufficientStock, setInsufficientStock] = useState([]);
+  const [newBrands, setNewBrands] = useState([]); // Track newly added brands (not yet saved to DB)
+  const [newProducts, setNewProducts] = useState([]); // Track newly added products (not yet saved to DB)
   const [newRecord, setNewRecord] = useState({
     brand_name: '',
     product_name: '',
@@ -160,9 +162,9 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
     return insufficient.length === 0;
   };
 
-  // Get unique values for dropdowns
-  const uniqueBrands = [...new Set(data.map(item => item.brand_name).filter(Boolean))];
-  const uniqueProducts = [...new Set(data.map(item => item.product_name).filter(Boolean))];
+  // Get unique values for dropdowns (include newly added brands/products)
+  const uniqueBrands = [...new Set([...data.map(item => item.brand_name).filter(Boolean), ...newBrands])];
+  const uniqueProducts = [...new Set([...data.map(item => item.product_name).filter(Boolean), ...newProducts])];
   const uniqueMaterials = [...new Set(rawMaterialsData.map(item => item.material_name).filter(Boolean))];
 
   const addRawMaterial = () => {
@@ -476,6 +478,7 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
     setShowProductDropdown(false);
     setShowMaterialDropdown({});
     setInsufficientStock([]);
+    // Note: We don't reset newBrands and newProducts here so they persist for the session
   };
 
   const startEdit = (record) => {
@@ -517,6 +520,21 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
     setNewRecord({ ...newRecord, brand_name: value });
   };
 
+  // Add new brand immediately
+  const handleAddNewBrand = () => {
+    if (manualBrandInput.trim()) {
+      const brandName = manualBrandInput.trim();
+      // Check if brand already exists in data or newBrands
+      const existingBrands = [...new Set(data.map(item => item.brand_name).filter(Boolean))];
+      // Add to newBrands array if not already exists
+      if (!newBrands.includes(brandName) && !existingBrands.includes(brandName)) {
+        setNewBrands([...newBrands, brandName]);
+      }
+      // Immediately select the newly added brand
+      selectExistingBrand(brandName);
+    }
+  };
+
   // Product dropdown functions
   const selectExistingProduct = (productName) => {
     setSelectedProductFromDropdown(productName);
@@ -542,6 +560,21 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
   const handleProductDropdownInputChange = (value) => {
     setSelectedProductFromDropdown(value);
     setNewRecord({ ...newRecord, product_name: value });
+  };
+
+  // Add new product immediately
+  const handleAddNewProduct = () => {
+    if (manualProductInput.trim()) {
+      const productName = manualProductInput.trim();
+      // Check if product already exists in data or newProducts
+      const existingProducts = [...new Set(data.map(item => item.product_name).filter(Boolean))];
+      // Add to newProducts array if not already exists
+      if (!newProducts.includes(productName) && !existingProducts.includes(productName)) {
+        setNewProducts([...newProducts, productName]);
+      }
+      // Immediately select the newly added product
+      selectExistingProduct(productName);
+    }
   };
 
   const toggleMaterialDropdown = (index) => {
@@ -653,13 +686,28 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
                       </div>
                     )}
                     {showManualBrandInput && (
-                      <input
-                        type="text"
-                        placeholder="Enter new brand name..."
-                        value={manualBrandInput}
-                        onChange={(e) => handleManualBrandInputChange(e.target.value)}
-                        className="w-full mt-2 px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#8B7CF8] text-xs sm:text-sm"
-                      />
+                      <div className="mt-2 flex space-x-2">
+                        <input
+                          type="text"
+                          placeholder="Enter new brand name..."
+                          value={manualBrandInput}
+                          onChange={(e) => handleManualBrandInputChange(e.target.value)}
+                          onKeyPress={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddNewBrand();
+                            }
+                          }}
+                          className="flex-1 px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#8B7CF8] text-xs sm:text-sm"
+                        />
+                        <button
+                          onClick={handleAddNewBrand}
+                          disabled={!manualBrandInput.trim()}
+                          className="px-3 sm:px-4 py-1.5 sm:py-2 bg-[#8B7CF8] text-white rounded-lg hover:bg-[#7B6CF8] disabled:opacity-50 disabled:cursor-not-allowed text-xs sm:text-sm font-medium transition-colors"
+                        >
+                          Add
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -711,13 +759,28 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
                       </div>
                     )}
                     {showManualProductInput && (
-                      <input
-                        type="text"
-                        placeholder="Enter new product name..."
-                        value={manualProductInput}
-                        onChange={(e) => handleManualProductInputChange(e.target.value)}
-                        className="w-full mt-2 px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#8B7CF8] text-xs sm:text-sm"
-                      />
+                      <div className="mt-2 flex space-x-2">
+                        <input
+                          type="text"
+                          placeholder="Enter new product name..."
+                          value={manualProductInput}
+                          onChange={(e) => handleManualProductInputChange(e.target.value)}
+                          onKeyPress={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddNewProduct();
+                            }
+                          }}
+                          className="flex-1 px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#8B7CF8] text-xs sm:text-sm"
+                        />
+                        <button
+                          onClick={handleAddNewProduct}
+                          disabled={!manualProductInput.trim()}
+                          className="px-3 sm:px-4 py-1.5 sm:py-2 bg-[#8B7CF8] text-white rounded-lg hover:bg-[#7B6CF8] disabled:opacity-50 disabled:cursor-not-allowed text-xs sm:text-sm font-medium transition-colors"
+                        >
+                          Add
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -759,12 +822,12 @@ export default function Manufacturing({ rawMaterialsData = [], onProductAdd = ()
                           </div>
                           {showMaterialDropdown[index] && (
                             <div className="absolute z-10 w-full mt-1 bg-white border border-gray-300 rounded-lg shadow-lg max-h-40 overflow-y-auto">
-                              <button
+                              {/* <button
                                 onClick={() => selectExistingMaterial(index, '')}
                                 className="w-full px-3 py-2 text-left text-xs sm:text-sm hover:bg-blue-50 border-b border-gray-100 font-medium text-black"
                               >
                                 + Add New Material
-                              </button>
+                              </button> */}
                               {uniqueMaterials.length > 0 && (
                                 <>
                                   <div className="px-3 py-1 text-xs text-gray-500 bg-gray-50 font-medium">

@@ -1,6 +1,6 @@
 import React from 'react'
-import { useState } from 'react'
-import { Plus, Edit2, Trash2, Save, X, ChevronDown } from 'lucide-react'
+import { useState, useEffect } from 'react'
+import { Plus, Edit2, Trash2, Save, X, ChevronDown, FileText } from 'lucide-react'
 import { dbOperations } from '@/lib/supabase'
 
 export default function RawMaterials({
@@ -21,6 +21,11 @@ export default function RawMaterials({
   const [selectedFromDropdown, setSelectedFromDropdown] = useState('')
   const [manualInput, setManualInput] = useState('')
   const [showManualInput, setShowManualInput] = useState(false)
+  const [showLogsModal, setShowLogsModal] = useState(false)
+  const [selectedMaterialForLogs, setSelectedMaterialForLogs] = useState(null)
+  const [materialLogs, setMaterialLogs] = useState([])
+  const [logsLoading, setLogsLoading] = useState(false)
+  const [logsError, setLogsError] = useState(null)
 
   const handleAddMaterial = async () => {
     if (!newMaterial.material_name || !newMaterial.current_quantity || !newMaterial.unit) {
@@ -31,13 +36,25 @@ export default function RawMaterials({
     setLoading(true)
     try {
       // ✅ Updated API call to use 'rawMaterials' table
-      const { data, error } = await dbOperations.addRawMaterial({
+      const { data: addedMaterial, error } = await dbOperations.addRawMaterial({
         ...newMaterial,
         current_quantity: parseFloat(newMaterial.current_quantity)
       })
 
       if (error) {
         throw new Error(error.message || 'Failed to add material')
+      }
+
+      // Log the purchase (new material added)
+      if (addedMaterial && addedMaterial[0]) {
+        await logMaterialChange(
+          addedMaterial[0].id,
+          newMaterial.material_name,
+          0,
+          parseFloat(newMaterial.current_quantity),
+          'purchased',
+          newMaterial.unit
+        )
       }
 
       // Reset form
@@ -69,18 +86,29 @@ export default function RawMaterials({
       return
     }
 
+    // Get previous quantity before update
+    const previousMaterial = data.find(m => m.id === material.id)
+    const previousQuantity = previousMaterial ? parseFloat(previousMaterial.current_quantity) : 0
+    const newQuantity = parseFloat(material.current_quantity)
+
     setLoading(true)
     try {
       // ✅ Updated API call to use 'rawMaterials' table
       const { data, error } = await dbOperations.updateRawMaterial(material.id, {
         material_name: material.material_name,
-        current_quantity: parseFloat(material.current_quantity),
+        current_quantity: newQuantity,
         unit: material.unit,
         remarks: material.remarks
       })
 
       if (error) {
         throw new Error(error.message || 'Failed to update material')
+      }
+
+      // Log the change
+      if (previousQuantity !== newQuantity) {
+        const logType = newQuantity > previousQuantity ? 'purchased' : 'removed'
+        await logMaterialChange(material.id, material.material_name, previousQuantity, newQuantity, logType, material.unit)
       }
 
       setEditingMaterial(null)
@@ -98,6 +126,10 @@ export default function RawMaterials({
   const handleDeleteMaterial = async (materialId) => {
     if (!confirm('Are you sure you want to delete this material?')) return
 
+    // Get material details before deletion for logging
+    const materialToDelete = data.find(m => m.id === materialId)
+    const previousQuantity = materialToDelete ? parseFloat(materialToDelete.current_quantity) : 0
+
     setLoading(true)
     try {
       // ✅ Updated API call to use 'rawMaterials' table
@@ -105,6 +137,18 @@ export default function RawMaterials({
 
       if (error) {
         throw new Error(error.message || 'Failed to delete material')
+      }
+
+      // Log the removal (deletion)
+      if (materialToDelete) {
+        await logMaterialChange(
+          materialId,
+          materialToDelete.material_name,
+          previousQuantity,
+          0,
+          'removed',
+          materialToDelete.unit
+        )
       }
 
       onRefresh()
@@ -128,14 +172,15 @@ export default function RawMaterials({
         throw new Error(`Material "${material_name}" not found in inventory`);
       }
 
+      const previousQuantity = parseFloat(material.current_quantity);
       let newQuantity;
       if (operation === 'decrease') {
-        newQuantity = parseFloat(material.current_quantity) - parseFloat(quantity);
+        newQuantity = previousQuantity - parseFloat(quantity);
         if (newQuantity < 0) {
           throw new Error(`Insufficient stock for ${material_name}. Available: ${material.current_quantity} ${material.unit}`);
         }
       } else if (operation === 'increase') {
-        newQuantity = parseFloat(material.current_quantity) + parseFloat(quantity);
+        newQuantity = previousQuantity + parseFloat(quantity);
       } else {
         throw new Error('Invalid operation. Use "increase" or "decrease"');
       }
@@ -150,6 +195,10 @@ export default function RawMaterials({
         throw new Error(error.message || 'Failed to update material quantity');
       }
 
+      // Log the change
+      const logType = operation === 'decrease' ? 'used' : 'purchased'
+      await logMaterialChange(material.id, material_name, previousQuantity, newQuantity, logType, unit)
+
       // Refresh the data to show updated quantities
       onRefresh();
 
@@ -160,6 +209,112 @@ export default function RawMaterials({
       throw error; // Re-throw to handle in manufacturing component
     }
   };
+
+  // Log material changes to database
+  const logMaterialChange = async (materialId, materialName, previousQuantity, currentQuantity, type, unit) => {
+    try {
+      const supabaseModule = await import('@/lib/supabase')
+      const supabase = supabaseModule.supabase
+      const quantityChange = currentQuantity - previousQuantity
+      
+      const { error } = await supabase
+        .from('raw_material_logs')
+        .insert([{
+          material_id: materialId,
+          material_name: materialName,
+          type: type, // 'purchased', 'used', or 'removed'
+          previous_quantity: previousQuantity,
+          current_quantity: currentQuantity,
+          quantity_change: quantityChange,
+          unit: unit,
+          total: currentQuantity,
+          created_at: new Date().toISOString()
+        }])
+
+      if (error) {
+        // Only log if it's not a missing table error (to avoid console spam)
+        if (!error.message || (!error.message.includes('does not exist') && !error.message.includes('relation'))) {
+          console.error('Error logging material change:', error)
+        }
+        // Don't throw - logging failure shouldn't break the main operation
+      }
+    } catch (error) {
+      // Only log if it's not a missing table error
+      if (!error.message || (!error.message.includes('does not exist') && !error.message.includes('relation'))) {
+        console.error('Error in logMaterialChange:', error)
+      }
+      // Silently fail - logging is not critical
+    }
+  }
+
+  // Fetch logs for a specific material
+  const fetchMaterialLogs = async (materialId) => {
+    setLogsLoading(true)
+    setLogsError(null)
+    try {
+      console.log('Fetching logs for material ID:', materialId)
+      const supabaseModule = await import('@/lib/supabase')
+      const supabase = supabaseModule.supabase
+      
+      // Try with quoted table name first (in case it's case-sensitive)
+      let { data: logs, error } = await supabase
+        .from('raw_material_logs')
+        .select('*')
+        .eq('material_id', materialId)
+        .order('created_at', { ascending: false })
+
+      // If that fails, try with different table name variations
+      if (error && (error.message?.includes('does not exist') || error.message?.includes('relation'))) {
+        console.log('Trying alternative table name...')
+        const result = await supabase
+          .from('"raw_material_logs"')
+          .select('*')
+          .eq('material_id', materialId)
+          .order('created_at', { ascending: false })
+        logs = result.data
+        error = result.error
+      }
+
+      console.log('Fetched logs:', logs)
+      console.log('Fetch error:', error)
+
+      if (error) {
+        // Check if error is due to missing table
+        if (error.message && (error.message.includes('does not exist') || error.message.includes('relation'))) {
+          console.warn('raw_material_logs table does not exist')
+          setLogsError('table_not_found')
+          setMaterialLogs([])
+          return
+        }
+        console.error('Error fetching logs:', error)
+        setLogsError(error.message || 'Failed to fetch logs')
+        setMaterialLogs([])
+        return
+      }
+
+      console.log('Setting logs:', logs)
+      setMaterialLogs(logs || [])
+      setLogsError(null)
+    } catch (error) {
+      console.error('Error fetching material logs:', error)
+      // If table doesn't exist or any other error
+      if (error.message && (error.message.includes('does not exist') || error.message.includes('relation'))) {
+        setLogsError('table_not_found')
+      } else {
+        setLogsError(error.message || 'Failed to fetch logs')
+      }
+      setMaterialLogs([])
+    } finally {
+      setLogsLoading(false)
+    }
+  }
+
+  // Handle Logs button click
+  const handleShowLogs = async (material) => {
+    setSelectedMaterialForLogs(material)
+    setShowLogsModal(true)
+    await fetchMaterialLogs(material.id)
+  }
 
   // Expose this function to parent component
   React.useEffect(() => {
@@ -462,6 +617,14 @@ export default function RawMaterials({
                       <td className="px-2 md:px-4 py-2 md:py-3">
                         <div className="flex space-x-1">
                           <button
+                            onClick={() => handleShowLogs(material)}
+                            className="flex items-center justify-center bg-blue-600 text-white rounded text-xs hover:bg-blue-700 w-14 h-8"
+                            title="View Logs"
+                          >
+                            <FileText className="h-3 w-3" />
+                            <span className="hidden sm:inline ml-1">Logs</span>
+                          </button>
+                          <button
                             onClick={() => startEdit(material)}
                             className="flex items-center justify-center text-white rounded text-xs hover:opacity-90 w-14 h-8"
                             style={{ backgroundColor: '#8B7CF8' }}
@@ -493,6 +656,195 @@ export default function RawMaterials({
           </table>
         </div>
       </div>
+
+      {/* Logs Modal */}
+      {showLogsModal && selectedMaterialForLogs && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm bg-white/10" onClick={() => {
+          setShowLogsModal(false)
+          setSelectedMaterialForLogs(null)
+          setMaterialLogs([])
+        }}>
+          <div className="bg-white rounded-2xl shadow-xl max-w-5xl w-full mx-4 max-h-[90vh] overflow-hidden flex flex-col" onClick={(e) => e.stopPropagation()}>
+            {/* Modal Header - Matching Dashboard Style */}
+            <div className="p-4 sm:p-6 border-b border-gray-200" style={{ background: 'linear-gradient(135deg, #8B7CF8 0%, #A78BFA 100%)' }}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-3">
+                  <div className="w-4 h-4 rounded-full flex-shrink-0 bg-white"></div>
+                  <div>
+                    <h3 className="text-lg sm:text-xl font-semibold text-white">
+                      Material Logs - {selectedMaterialForLogs.material_name}
+                    </h3>
+                    <p className="text-sm text-white/90 mt-1">
+                      Current Quantity: {selectedMaterialForLogs.current_quantity} {selectedMaterialForLogs.unit}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    setShowLogsModal(false)
+                    setSelectedMaterialForLogs(null)
+                    setMaterialLogs([])
+                  }}
+                  className="p-2 hover:bg-white/20 rounded-lg transition-colors"
+                >
+                  <X className="h-5 w-5 text-white" />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-gray-50">
+              {logsLoading ? (
+                <div className="flex items-center justify-center py-12">
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-[#8B7CF8]"></div>
+                </div>
+              ) : materialLogs && materialLogs.length > 0 ? (
+                <div className="bg-white rounded-2xl shadow-lg border border-gray-100 overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse">
+                      <thead>
+                        <tr style={{ backgroundColor: '#8B7CF8' }}>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white border-r border-white/20 rounded-tl-lg whitespace-nowrap">Type</th>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">Time</th>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">Previous</th>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">Current</th>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white border-r border-white/20 whitespace-nowrap">Quantity</th>
+                          <th className="px-3 sm:px-4 py-3 text-left text-xs sm:text-sm font-medium text-white rounded-tr-lg whitespace-nowrap">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {materialLogs.map((log, index) => {
+                          // Calculate quantity change: previous - current = quantity (as per requirement)
+                          // But display it as the difference (current - previous) for clarity
+                          const quantityChange = log.quantity_change !== undefined 
+                            ? log.quantity_change 
+                            : (log.current_quantity - log.previous_quantity)
+                          
+                          const typeColors = {
+                            purchased: 'bg-green-100 text-green-800',
+                            used: 'bg-orange-100 text-orange-800',
+                            removed: 'bg-red-100 text-red-800'
+                          }
+                          const typeLabels = {
+                            purchased: 'Purchased',
+                            used: 'Used',
+                            removed: 'Removed'
+                          }
+                          
+                          return (
+                            <tr 
+                              key={log.id || index} 
+                              className={`hover:bg-gray-50 border-b border-gray-200 ${index % 2 === 0 ? 'bg-white' : 'bg-gray-50/50'}`}
+                            >
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm border-r border-gray-200">
+                                <span className={`inline-flex px-2 py-1 rounded-full text-xs font-medium ${typeColors[log.type] || 'bg-gray-100 text-gray-800'}`}>
+                                  {typeLabels[log.type] || log.type}
+                                </span>
+                              </td>
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm text-gray-700 border-r border-gray-200">
+                                {new Date(log.created_at).toLocaleString('en-GB', {
+                                  year: 'numeric',
+                                  month: '2-digit',
+                                  day: '2-digit',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit'
+                                })}
+                              </td>
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm text-gray-900 font-medium border-r border-gray-200">
+                                {parseFloat(log.previous_quantity).toLocaleString('en-IN', { maximumFractionDigits: 2 })} {log.unit || selectedMaterialForLogs.unit}
+                              </td>
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm text-gray-900 font-medium border-r border-gray-200">
+                                {parseFloat(log.current_quantity).toLocaleString('en-IN', { maximumFractionDigits: 2 })} {log.unit || selectedMaterialForLogs.unit}
+                              </td>
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm font-medium border-r border-gray-200">
+                                <span className={quantityChange >= 0 ? 'text-green-600' : 'text-red-600'}>
+                                  {quantityChange >= 0 ? '+' : ''}{parseFloat(quantityChange).toLocaleString('en-IN', { maximumFractionDigits: 2 })} {log.unit || selectedMaterialForLogs.unit}
+                                </span>
+                              </td>
+                              <td className="px-3 sm:px-4 py-3 text-xs sm:text-sm font-semibold text-gray-900">
+                                {parseFloat(log.total || log.current_quantity).toLocaleString('en-IN', { maximumFractionDigits: 2 })} {log.unit || selectedMaterialForLogs.unit}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : logsError === 'table_not_found' ? (
+                <div className="text-center py-8">
+                  <FileText className="h-12 w-12 mx-auto mb-3 text-gray-400" />
+                  <p className="text-sm font-medium text-gray-800 mb-2">Logs table not found</p>
+                  <p className="text-xs text-gray-600 mb-4">
+                    The raw_material_logs table needs to be created in Supabase.
+                  </p>
+                  <p className="text-xs text-gray-500 mb-2">
+                    Material ID: {selectedMaterialForLogs?.id} | Check browser console for details
+                  </p>
+                  <div className="bg-gray-50 border border-gray-200 rounded-lg p-4 text-left max-w-2xl mx-auto">
+                    <p className="text-xs font-medium text-gray-700 mb-2">Run this SQL in Supabase SQL Editor:</p>
+                    <pre className="text-xs bg-gray-800 text-green-400 p-3 rounded overflow-x-auto">
+{`CREATE TABLE public.raw_material_logs (
+  id SERIAL PRIMARY KEY,
+  material_id INTEGER NOT NULL,
+  material_name VARCHAR NOT NULL,
+  type VARCHAR NOT NULL,
+  previous_quantity NUMERIC NOT NULL,
+  current_quantity NUMERIC NOT NULL,
+  quantity_change NUMERIC NOT NULL,
+  unit VARCHAR NOT NULL,
+  total NUMERIC NOT NULL,
+  created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT raw_material_logs_material_id_fkey 
+    FOREIGN KEY (material_id) 
+    REFERENCES public."rawMaterials"(id) 
+    ON DELETE CASCADE
+);
+
+CREATE INDEX idx_raw_material_logs_material_id 
+  ON public.raw_material_logs(material_id);
+
+CREATE INDEX idx_raw_material_logs_created_at 
+  ON public.raw_material_logs(created_at DESC);`}
+                    </pre>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-center py-8 text-gray-500">
+                  <FileText className="h-12 w-12 mx-auto mb-3 text-gray-400" />
+                  <p className="text-sm">No logs found for this material</p>
+                  <p className="text-xs text-gray-400 mt-2">
+                    Material ID: {selectedMaterialForLogs?.id} | Logs count: {materialLogs?.length || 0}
+                  </p>
+                  {logsError && (
+                    <p className="text-xs text-red-500 mt-2">Error: {logsError}</p>
+                  )}
+                  <p className="text-xs text-blue-500 mt-4">
+                    💡 Tip: Logs are created automatically when materials are added, updated, used, or deleted.
+                    <br />
+                    If the table exists but no logs appear, check the browser console for details.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-4 sm:p-6 border-t border-gray-200 bg-white flex justify-end">
+              <button
+                onClick={() => {
+                  setShowLogsModal(false)
+                  setSelectedMaterialForLogs(null)
+                  setMaterialLogs([])
+                }}
+                className="px-6 py-2 bg-gray-500 text-white rounded-lg hover:bg-gray-600 text-sm font-medium transition-colors"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
